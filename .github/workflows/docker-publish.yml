@@ -285,8 +285,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - host: mgmt
-            stacks: mgmt-archview
+          - host: deploy-seat
+            stacks: deploy-seat-archview
           - host: media
             stacks: media-archview
           - host: storage
@@ -297,6 +297,8 @@ jobs:
             stacks: photos-archview
           - host: paseo
             stacks: paseo-archview
+          - host: media-paseo
+            stacks: media-archview
     runs-on: ubuntu-latest
     environment: production
     steps:
