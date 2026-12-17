@@ -287,8 +287,6 @@ jobs:
         include:
           - host: deploy-seat
             stacks: deploy-seat-archview
-          - host: media
-            stacks: media-archview
           - host: storage
             stacks: storage-archview
           - host: rossmoney
