@@ -258,10 +258,11 @@ jobs:
 
   # Redeploy every ArchView stack after the image is published. The fleet's
   # stacks are Ansible-managed files on disk, so the fleet deploy job asks the
-  # deploy gateway over the tailnet to pull and recreate the named stack on the
-  # named host. The gateway validates the host and stacks itself and refuses a
-  # stack the host does not declare, so a wrong mapping fails loudly instead of
-  # silently doing nothing.
+  # deploy seat over the tailnet to pull and recreate the named stack on the
+  # named host, through the seat's deploy-hop forced command. The seat
+  # validates the host and stacks itself and refuses a stack the host does not
+  # declare, so a wrong mapping fails loudly instead of silently doing
+  # nothing.
   #
   # Vortex is not in the Ansible fleet inventory, so it deploys separately via
   # the vortex-deploy wrapper on a vortex self-hosted runner.
@@ -272,9 +273,9 @@ jobs:
   # workflow load. Keep the transport in step with those reusable workflows.
   #
   # Three repository secrets are the contract: TS_AUTHKEY joins the tailnet,
-  # DEPLOY_GATEWAY_SSH_KEY is this repository's private key for the gateway,
-  # and DEPLOY_GATEWAY_KNOWN_HOSTS is the pinned gateway host key. The host key
-  # is pinned rather than scanned at run time, so there is no accept-new and no
+  # DEPLOY_SEAT_SSH_KEY is this repository's private key for the deploy seat,
+  # and DEPLOY_SEAT_KNOWN_HOSTS is the pinned seat host key. The host key is
+  # pinned rather than scanned at run time, so there is no accept-new and no
   # root SSH from a runner.
   deploy-fleet:
     name: Deploy ${{ matrix.stacks }} on ${{ matrix.host }}
@@ -305,30 +306,31 @@ jobs:
           authkey: ${{ secrets.TS_AUTHKEY }}
           hostname: gh-archview-${{ github.run_id }}-${{ matrix.host }}
 
-      - name: Install the gateway key and its pinned host key
+      - name: Install the deploy-seat key and its pinned host key
         env:
-          GATEWAY_KEY: ${{ secrets.DEPLOY_GATEWAY_SSH_KEY }}
-          GATEWAY_HOST_KEY: ${{ secrets.DEPLOY_GATEWAY_KNOWN_HOSTS }}
+          SEAT_KEY: ${{ secrets.DEPLOY_SEAT_SSH_KEY }}
+          SEAT_HOST_KEY: ${{ secrets.DEPLOY_SEAT_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           install -d -m 0700 "$HOME/.ssh"
-          printf '%s\n' "$GATEWAY_KEY" > "$HOME/.ssh/gateway"
-          chmod 0600 "$HOME/.ssh/gateway"
-          printf '%s\n' "$GATEWAY_HOST_KEY" > "$HOME/.ssh/gateway_known_hosts"
-          chmod 0600 "$HOME/.ssh/gateway_known_hosts"
+          printf '%s\n' "$SEAT_KEY" > "$HOME/.ssh/seat"
+          chmod 0600 "$HOME/.ssh/seat"
+          printf '%s\n' "$SEAT_HOST_KEY" > "$HOME/.ssh/seat_known_hosts"
+          chmod 0600 "$HOME/.ssh/seat_known_hosts"
 
-      - name: Ask the deploy gateway to deploy
+      - name: Ask the deploy seat to deploy
         env:
           TARGET_HOST: ${{ matrix.host }}
           TARGET_STACKS: ${{ matrix.stacks }}
         run: |
           set -euo pipefail
-          ssh -i "$HOME/.ssh/gateway" \
+          ssh -T -i "$HOME/.ssh/seat" \
             -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$HOME/.ssh/gateway_known_hosts" \
+            -o UserKnownHostsFile="$HOME/.ssh/seat_known_hosts" \
             -o ConnectTimeout=30 \
-            deploy-hop@deploy-gateway.tail81cbd2.ts.net \
+            -p 32 \
+            deploy-hop@deploy-seat.tail81cbd2.ts.net \
             "deploy $TARGET_HOST $TARGET_STACKS"
 
   deploy-vortex:
