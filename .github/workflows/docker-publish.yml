@@ -332,12 +332,13 @@ jobs:
               "ansible/files/stacks/storage/storage-archview/compose.yaml",
           )
           IAC_TEST_FILE = "scripts/test-archview-hosts.py"
-          VORTEX_FILES = (
-              "ansible/files/stacks/vortex/vortex-archview/compose.yaml",
-              "ansible/tests/test_converge_and_pins.py",
-          )
+          VORTEX_COMPOSE = "ansible/files/stacks/vortex/vortex-archview/compose.yaml"
+          VORTEX_TEST_FILE = "ansible/tests/test_converge_and_pins.py"
           PIN_RE = re.compile(
               r"(ghcr\.io/tekkifox/archview(?::[A-Za-z0-9._-]+)?)@sha256:[0-9a-f]{64}"
+          )
+          VORTEX_TEST_PIN_RE = re.compile(
+              r'("ghcr\.io/tekkifox/archview": "sha256:)([0-9a-f]{64})(")'
           )
           TEST_DIGEST_RE = re.compile(
               r"(ghcr\.io/tekkifox/archview(?::[A-Za-z0-9._-]+)?@sha256:)"
@@ -573,13 +574,34 @@ jobs:
               print(f"Merged infrastructure-as-code MR: {mr_url}")
 
 
+          def bump_vortex_test(path, text):
+              matches = list(VORTEX_TEST_PIN_RE.finditer(text))
+              if len(matches) != 1:
+                  fail(
+                      f"{path}: expected exactly one pinned ghcr.io/tekkifox/archview "
+                      f"mapping, found {len(matches)}"
+                  )
+              new_hex = DIGEST.split("sha256:", 1)[1]
+              updated = VORTEX_TEST_PIN_RE.sub(
+                  lambda m: f"{m.group(1)}{new_hex}{m.group(3)}", text
+              )
+              return updated, updated != text
+
+
           def bump_vortex():
               changed = {}
-              for path in VORTEX_FILES:
-                  text = fetch_file(VORTEX_PROJECT, path, "main", VORTEX_IAC_TOKEN)
-                  updated, did_change = bump(path, text)
-                  if did_change:
-                      changed[path] = updated
+              compose_text = fetch_file(
+                  VORTEX_PROJECT, VORTEX_COMPOSE, "main", VORTEX_IAC_TOKEN
+              )
+              updated, did_change = bump(VORTEX_COMPOSE, compose_text)
+              if did_change:
+                  changed[VORTEX_COMPOSE] = updated
+              test_text = fetch_file(
+                  VORTEX_PROJECT, VORTEX_TEST_FILE, "main", VORTEX_IAC_TOKEN
+              )
+              updated, did_change = bump_vortex_test(VORTEX_TEST_FILE, test_text)
+              if did_change:
+                  changed[VORTEX_TEST_FILE] = updated
               if not changed:
                   print(
                       "vortexservers_iac already pins archview to "
