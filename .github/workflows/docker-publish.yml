@@ -157,6 +157,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build, build-arm64]
     if: github.event_name != 'pull_request'
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
     steps:
       - name: Download amd64 digest
         uses: actions/download-artifact@v8
@@ -218,6 +220,22 @@ jobs:
             "ghcr.io/${GITHUB_REPOSITORY}@${amd64_digest}" \
             "ghcr.io/${GITHUB_REPOSITORY}@${arm64_digest}"
 
+      # Expose the digest of the multi-arch manifest just published. The pin
+      # job below uses it to bump the digest pins in the private GitLab IaC
+      # repositories before any stack is deployed.
+      - name: Read published manifest digest
+        id: digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect "ghcr.io/${{ github.repository }}:latest" \
+            --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid manifest digest: $digest" >&2
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       # A merge that silently drops a platform still pushes cleanly, and the
       # fleet would only notice on an ARM host at pull time. Read the index
       # back from the registry and fail the job unless both builds are in it,
@@ -256,32 +274,329 @@ jobs:
             fi
           done
 
-  # Redeploy every ArchView stack after the image is published. The fleet's
-  # stacks are Ansible-managed files on disk, so the fleet deploy job asks the
-  # deploy seat over the tailnet to pull and recreate the named stack on the
-  # named host, through the seat's deploy-hop forced command. The seat
-  # validates the host and stacks itself and refuses a stack the host does not
-  # declare, so a wrong mapping fails loudly instead of silently doing
-  # nothing.
+  # Bump the digest pins in both private GitLab IaC repositories before any
+  # stack deploys, so each deploy pulls the image that was just published. The
+  # two repositories are checked independently because their pins can differ.
+  #
+  # infrastructure-as-code (project 89411107) protects main, so changes go
+  # through a branch and merge request; the job waits for the MR pipeline and
+  # merges only when it succeeds. vortexservers_iac (project 90586059) allows
+  # Maintainers to push main directly, so both the compose pin and the pin test
+  # go in one commit with [skip ci] to avoid starting a pipeline.
+  #
+  # Neither repository is asked to run a pipeline or converge here. The deploy
+  # playbooks sync the stack's plain compose file from updated main during the
+  # deploy itself. Two repository secrets are the contract: IAC_TOKEN is a
+  # Maintainer bot token for project 89411107, and VORTEX_IAC_TOKEN is an
+  # API/write token for project 90586059. Tokens are never printed.
+  pin:
+    name: Pin archview digest in GitLab IaC
+    needs: [merge]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Bump archview digest pins in GitLab IaC repositories
+        shell: bash
+        env:
+          DIGEST: ${{ needs.merge.outputs.digest }}
+          IAC_TOKEN: ${{ secrets.IAC_TOKEN }}
+          VORTEX_IAC_TOKEN: ${{ secrets.VORTEX_IAC_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          GITLAB_API = "https://gitlab.com/api/v4"
+          IAC_PROJECT = "89411107"
+          VORTEX_PROJECT = "90586059"
+          IAC_FILES = (
+              "ansible/files/stacks/deploy-seat/deploy-seat-archview/compose.yaml",
+              "ansible/files/stacks/media-paseo/media-archview/compose.yaml",
+              "ansible/files/stacks/media/media-archview/compose.yaml",
+              "ansible/files/stacks/paseo/paseo-archview/compose.yaml",
+              "ansible/files/stacks/photos/photos-archview/compose.yaml",
+              "ansible/files/stacks/rossmoney/rossmoney-archview/compose.yaml",
+              "ansible/files/stacks/storage/storage-archview/compose.yaml",
+          )
+          VORTEX_FILES = (
+              "ansible/files/stacks/vortex/vortex-archview/compose.yaml",
+              "ansible/tests/test_converge_and_pins.py",
+          )
+          PIN_RE = re.compile(
+              r"(ghcr\.io/tekkifox/archview(?::[A-Za-z0-9._-]+)?)@sha256:[0-9a-f]{64}"
+          )
+          DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+          def fail(message):
+              print(f"ERROR: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+
+          def require_env(name):
+              value = os.environ.get(name, "")
+              if not value:
+                  fail(f"required environment variable {name} is empty")
+              return value
+
+
+          DIGEST = require_env("DIGEST")
+          if not DIGEST_RE.match(DIGEST):
+              fail(f"invalid digest: {DIGEST!r}")
+          SHORT_DIGEST = DIGEST.split(":", 1)[1][:12]
+          RUN_ID = require_env("RUN_ID")
+          RUN_URL = require_env("RUN_URL")
+          IAC_TOKEN = require_env("IAC_TOKEN")
+          VORTEX_IAC_TOKEN = require_env("VORTEX_IAC_TOKEN")
+
+
+          def api(method, path, token, body=None, raw=False):
+              url = f"{GITLAB_API}{path}"
+              data = None
+              if body is not None:
+                  data = json.dumps(body).encode("utf-8")
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("PRIVATE-TOKEN", token)
+              if data is not None:
+                  req.add_header("Content-Type", "application/json")
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as response:
+                      payload = response.read()
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode("utf-8", "replace")
+                  fail(f"GitLab API {method} {url} failed with HTTP {exc.code}: {detail[:2000]}")
+              except urllib.error.URLError as exc:
+                  fail(f"GitLab API {method} {url} failed: {exc.reason}")
+              if raw:
+                  return payload
+              if not payload:
+                  return None
+              try:
+                  return json.loads(payload)
+              except json.JSONDecodeError:
+                  fail(f"GitLab API {method} {url} returned non-JSON response")
+
+
+          def fetch_file(project, path, ref, token):
+              encoded = urllib.parse.quote(path, safe="")
+              query = urllib.parse.urlencode({"ref": ref})
+              payload = api(
+                  "GET",
+                  f"/projects/{project}/repository/files/{encoded}/raw?{query}",
+                  token,
+                  raw=True,
+              )
+              return payload.decode("utf-8")
+
+
+          def bump(path, text):
+              matches = list(PIN_RE.finditer(text))
+              if len(matches) != 1:
+                  fail(
+                      f"{path}: expected exactly one pinned ghcr.io/tekkifox/archview "
+                      f"digest, found {len(matches)}"
+                  )
+              updated = PIN_RE.sub(lambda m: f"{m.group(1)}@{DIGEST}", text)
+              return updated, updated != text
+
+
+          def commit_message():
+              return (
+                  f"ci: pin archview to {SHORT_DIGEST}\n\n"
+                  f"Published by {RUN_URL}\n"
+                  f"Digest: {DIGEST}\n"
+              )
+
+
+          def wait_for_iac_pipeline(iid, mr_url):
+              deadline = time.monotonic() + 15 * 60
+              no_pipeline_since = None
+              last_status = "no pipeline yet"
+              last_pipeline_url = "(none)"
+              while True:
+                  mr = api(
+                      "GET",
+                      f"/projects/{IAC_PROJECT}/merge_requests/{iid}",
+                      IAC_TOKEN,
+                  )
+                  pipeline = mr.get("head_pipeline")
+                  if pipeline is None:
+                      if no_pipeline_since is None:
+                          no_pipeline_since = time.monotonic()
+                      elif time.monotonic() - no_pipeline_since >= 120:
+                          print(
+                              f"No pipeline reported for {mr_url} after 120s; "
+                              "merging without one."
+                          )
+                          return
+                  else:
+                      no_pipeline_since = None
+                      status = pipeline.get("status", "unknown")
+                      last_status = status
+                      last_pipeline_url = pipeline.get("web_url") or (
+                          f"https://gitlab.com/pipelines/{pipeline.get('id')}"
+                      )
+                      if status == "success":
+                          print(f"IaC pipeline succeeded: {last_pipeline_url}")
+                          return
+                      if status in {"failed", "canceled", "skipped"}:
+                          fail(
+                              f"IaC pipeline for {mr_url} ended with status "
+                              f"{status}: {last_pipeline_url}"
+                          )
+                  if time.monotonic() >= deadline:
+                      fail(
+                          f"Timed out after 15 minutes waiting for the IaC pipeline "
+                          f"for {mr_url} (last status: {last_status}, pipeline: "
+                          f"{last_pipeline_url})"
+                      )
+                  time.sleep(10)
+
+
+          def bump_iac():
+              changed = {}
+              for path in IAC_FILES:
+                  text = fetch_file(IAC_PROJECT, path, "main", IAC_TOKEN)
+                  updated, did_change = bump(path, text)
+                  if did_change:
+                      changed[path] = updated
+              if not changed:
+                  print(
+                      "infrastructure-as-code already pins archview to "
+                      f"{DIGEST}; skipping merge request."
+                  )
+                  return
+              branch = f"pin/archview-{SHORT_DIGEST}-run{RUN_ID}"
+              api(
+                  "POST",
+                  f"/projects/{IAC_PROJECT}/repository/branches",
+                  IAC_TOKEN,
+                  {"branch": branch, "ref": "main"},
+              )
+              actions = [
+                  {"action": "update", "file_path": path, "content": content}
+                  for path, content in sorted(changed.items())
+              ]
+              api(
+                  "POST",
+                  f"/projects/{IAC_PROJECT}/repository/commits",
+                  IAC_TOKEN,
+                  {
+                      "branch": branch,
+                      "commit_message": commit_message(),
+                      "actions": actions,
+                  },
+              )
+              mr = api(
+                  "POST",
+                  f"/projects/{IAC_PROJECT}/merge_requests",
+                  IAC_TOKEN,
+                  {
+                      "source_branch": branch,
+                      "target_branch": "main",
+                      "title": f"ci: pin archview to {SHORT_DIGEST}",
+                      "description": (
+                          f"Bump the archview digest pin to `{DIGEST}`.\n\n"
+                          f"GitHub run: {RUN_URL}\n"
+                      ),
+                      "remove_source_branch": True,
+                  },
+              )
+              iid = mr["iid"]
+              mr_url = mr.get("web_url") or (
+                  f"https://gitlab.com/projects/{IAC_PROJECT}/merge_requests/{iid}"
+              )
+              print(f"Opened infrastructure-as-code MR: {mr_url}")
+              wait_for_iac_pipeline(iid, mr_url)
+              api(
+                  "PUT",
+                  f"/projects/{IAC_PROJECT}/merge_requests/{iid}/merge",
+                  IAC_TOKEN,
+                  {
+                      "merge_when_pipeline_succeeds": False,
+                      "should_remove_source_branch": True,
+                  },
+              )
+              print(f"Merged infrastructure-as-code MR: {mr_url}")
+
+
+          def bump_vortex():
+              changed = {}
+              for path in VORTEX_FILES:
+                  text = fetch_file(VORTEX_PROJECT, path, "main", VORTEX_IAC_TOKEN)
+                  updated, did_change = bump(path, text)
+                  if did_change:
+                      changed[path] = updated
+              if not changed:
+                  print(
+                      "vortexservers_iac already pins archview to "
+                      f"{DIGEST}; skipping commit."
+                  )
+                  return
+              actions = [
+                  {"action": "update", "file_path": path, "content": content}
+                  for path, content in sorted(changed.items())
+              ]
+              result = api(
+                  "POST",
+                  f"/projects/{VORTEX_PROJECT}/repository/commits",
+                  VORTEX_IAC_TOKEN,
+                  {
+                      "branch": "main",
+                      "commit_message": commit_message() + "\n[skip ci]\n",
+                      "actions": actions,
+                  },
+              )
+              commit_url = result.get("web_url") or result.get("id")
+              print(f"Committed archview pin to vortexservers_iac main: {commit_url}")
+
+
+          bump_iac()
+          bump_vortex()
+          PY
+
+  # Redeploy every ArchView stack after the image is published and its digest
+  # pins are updated in both GitLab IaC repositories. The fleet's stacks are
+  # Ansible-managed files on disk, so the fleet deploy job asks the deploy seat
+  # over the tailnet to pull and recreate exactly the named single stack on the
+  # named host, through the seat's deploy-hop forced command. The seat validates
+  # the host and stack itself and refuses a stack the host does not declare, so
+  # a wrong mapping fails loudly instead of silently doing nothing. The deploy
+  # playbook syncs the stack's plain compose file from updated IaC main.
   #
   # Vortex is not in the Ansible fleet inventory, so it deploys separately on a
   # vortexservers self-hosted runner through the collection's built-in
-  # fleet-deploy wrapper, whose contract is
-  # `fleet-deploy <host> <stack> [deploy|restart]`.
+  # fleet-deploy wrapper for the single vortex-archview stack, whose contract is
+  # `fleet-deploy <host> <stack> [deploy|restart]`. It too uses the updated
+  # vortexservers_iac main compose file. Neither deploy converges.
   #
   # These jobs are self-contained instead of calling reusable deploy workflows
   # in private infrastructure repositories, because a public repository cannot
   # call a reusable workflow stored in a private one and GitHub rejects it at
   # workflow load. Keep the transport in step with those reusable workflows.
   #
-  # Three repository secrets are the contract: TS_AUTHKEY joins the tailnet,
-  # DEPLOY_SEAT_SSH_KEY is this repository's private key for the deploy seat,
-  # and DEPLOY_SEAT_KNOWN_HOSTS is the pinned seat host key. The host key is
-  # pinned rather than scanned at run time, so there is no accept-new and no
-  # root SSH from a runner.
+  # Five repository secrets are the contract: IAC_TOKEN and VORTEX_IAC_TOKEN
+  # let the pin job update the two private IaC repositories, TS_AUTHKEY joins
+  # the tailnet, DEPLOY_SEAT_SSH_KEY is this repository's private key for the
+  # deploy seat, and DEPLOY_SEAT_KNOWN_HOSTS is the pinned seat host key. The
+  # host key is pinned rather than scanned at run time, so there is no
+  # accept-new and no root SSH from a runner.
   deploy-fleet:
     name: Deploy ${{ matrix.stacks }} on ${{ matrix.host }}
-    needs: [merge]
+    needs: [merge, pin]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
@@ -337,7 +652,7 @@ jobs:
 
   deploy-vortex:
     name: Deploy vortex-archview on vortex
-    needs: [merge]
+    needs: [merge, pin]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on:
       - self-hosted

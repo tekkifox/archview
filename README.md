@@ -756,22 +756,40 @@ interactive login.
 
 [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml)
 builds and publishes the multi-arch image on pushes to `main` or `dev`. Once
-the manifest is published, deploy jobs redeploy the ArchView stacks; there are
-no webhooks to configure.
+the manifest is published, the `pin` job updates the digest pins in both
+private GitLab IaC repositories, and the deploy jobs then redeploy each single
+ArchView stack. There are no webhooks to configure.
+
+The `pin` job runs only for pushes to `main`. It reads the manifest digest from
+the published `latest` tag, then checks the two repositories independently:
+
+- `infrastructure-as-code` (GitLab project `89411107`): every compose file under
+  `ansible/files/stacks/` that pins `ghcr.io/tekkifox/archview` is updated to
+  the new digest. Because `main` is protected, the changes go through a branch
+  and merge request, which is merged only after its pipeline succeeds. If every
+  file already has the digest, no merge request is opened.
+- `vortexservers_iac` (GitLab project `90586059`): the vortex compose file and
+  its pin test are updated to the new digest in one direct commit to `main`,
+  with `[skip ci]` so no pipeline starts. If both files already have the
+  digest, no commit is made.
+
+The pin job never triggers a pipeline or converge. The IaC and vortex deploy
+playbooks sync each stack's plain compose file from updated `main` during the
+deploy itself.
 
 The fleet's stacks are Ansible-managed files on disk. The fleet deploy job runs
-once per host through a matrix on a self-hosted runner. Each run asks the
-fleet's deploy seat on mgmt, over SSH, to pull and recreate exactly the named
-stack on exactly that host. The seat validates the host and stack itself and
-refuses a stack the host does not declare, so a wrong mapping fails loudly
-instead of silently doing nothing. The runner has the deploy-only SSH key
-preinstalled.
+after `pin` once per host through a matrix on a GitHub-hosted runner that joins
+the tailnet. Each run asks the fleet's deploy seat over SSH to pull and
+recreate exactly the named single stack on exactly that host. The seat
+validates the host and stack itself and refuses a stack the host does not
+declare, so a wrong mapping fails loudly instead of silently doing nothing.
 
-Vortex is not in the Ansible fleet inventory, so it deploys separately on a
-self-hosted runner labelled `vortexservers` through the collection's built-in
-`fleet-deploy` wrapper for the `vortex-archview` stack. The wrapper's contract
-is `fleet-deploy <host> <stack> [deploy|restart]`, and the workflow runs
-`sudo -n /usr/local/bin/fleet-deploy vortex vortex-archview deploy`.
+Vortex is not in the Ansible fleet inventory, so it deploys separately after
+`pin` on a self-hosted runner labelled `vortexservers` through the collection's
+built-in `fleet-deploy` wrapper for the single `vortex-archview` stack. The
+wrapper's contract is `fleet-deploy <host> <stack> [deploy|restart]`, and the
+workflow runs `sudo -n /usr/local/bin/fleet-deploy vortex vortex-archview deploy`.
+Neither deploy job runs a converge.
 
 The jobs are self-contained rather than calling reusable deploy workflows in
 private infrastructure repositories, because a public repository cannot call a
@@ -780,28 +798,32 @@ before any job runs. The steps are duplicated here as the price of this
 repository being public, so they must be kept in step with the reusable
 workflows.
 
-Each fleet host runs one stack, named `<host>-archview` in the fleet inventory:
+Each fleet host runs one stack named `<host>-archview` in the fleet inventory:
 
 | Host | Stack |
 | --- | --- |
-| `mgmt` | `mgmt-archview` |
-| `media` | `media-archview` |
+| `deploy-seat` | `deploy-seat-archview` |
+| `media-paseo` | `media-archview` |
 | `storage` | `storage-archview` |
 | `rossmoney` | `rossmoney-archview` |
 | `photos` | `photos-archview` |
 | `paseo` | `paseo-archview` |
 
 The fleet matrix uses `fail-fast: false`, so one host failing does not cancel
-the others. One repository secret is required for the fleet deploy:
+the others. Repository secrets required by the pin and deploy jobs:
 
 | Secret | Purpose |
 | --- | --- |
-| `DEPLOY_SEAT_HOST` | Tailnet address of the deploy seat on mgmt |
+| `IAC_TOKEN` | GitLab Maintainer bot token for `infrastructure-as-code` (project `89411107`) |
+| `VORTEX_IAC_TOKEN` | GitLab API/write token for `vortexservers_iac` (project `90586059`) |
+| `TS_AUTHKEY` | Tailnet auth key used by the fleet deploy runner |
+| `DEPLOY_SEAT_SSH_KEY` | Private key for the deploy seat's deploy-hop command |
+| `DEPLOY_SEAT_KNOWN_HOSTS` | Pinned deploy seat host key |
 
 To deploy a fleet stack on a new host, add a `host`/`stacks` pair to the fleet
 matrix. The host must be one of the inventory hosts the deploy seat accepts.
 
-This deploy secret is unrelated to the `PORTAINER_URL` and `PORTAINER_API_KEY`
+These deploy secrets are unrelated to the `PORTAINER_URL` and `PORTAINER_API_KEY`
 runtime settings described above: those configure ArchView's own
 endpoint-management feature and are set in the container's environment, not
 here.
