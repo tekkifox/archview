@@ -331,12 +331,17 @@ jobs:
               "ansible/files/stacks/rossmoney/rossmoney-archview/compose.yaml",
               "ansible/files/stacks/storage/storage-archview/compose.yaml",
           )
+          IAC_TEST_FILE = "scripts/test-archview-hosts.py"
           VORTEX_FILES = (
               "ansible/files/stacks/vortex/vortex-archview/compose.yaml",
               "ansible/tests/test_converge_and_pins.py",
           )
           PIN_RE = re.compile(
               r"(ghcr\.io/tekkifox/archview(?::[A-Za-z0-9._-]+)?)@sha256:[0-9a-f]{64}"
+          )
+          TEST_DIGEST_RE = re.compile(
+              r"(ghcr\.io/tekkifox/archview(?::[A-Za-z0-9._-]+)?@sha256:)"
+              r"([\"'\s]*)([0-9a-f]{64})"
           )
           DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -467,12 +472,47 @@ jobs:
 
 
           def bump_iac():
+              new_hex = DIGEST.split("sha256:", 1)[1]
               changed = {}
+              old_hex = None
               for path in IAC_FILES:
                   text = fetch_file(IAC_PROJECT, path, "main", IAC_TOKEN)
+                  match = PIN_RE.search(text)
+                  if match is None:
+                      fail(
+                          f"{path}: expected exactly one pinned "
+                          "ghcr.io/tekkifox/archview digest, found 0"
+                      )
+                  pin_hex = match.group(0).rsplit("sha256:", 1)[1]
+                  if old_hex is None or (old_hex == new_hex and pin_hex != new_hex):
+                      old_hex = pin_hex
                   updated, did_change = bump(path, text)
                   if did_change:
                       changed[path] = updated
+              test_text = fetch_file(IAC_PROJECT, IAC_TEST_FILE, "main", IAC_TOKEN)
+              if old_hex != new_hex:
+                  count = test_text.count(old_hex)
+                  if count != 1:
+                      fail(
+                          f"{IAC_TEST_FILE}: expected the previous archview "
+                          f"digest {old_hex} exactly once, found {count}"
+                      )
+                  test_updated = test_text.replace(old_hex, new_hex)
+              elif new_hex in test_text:
+                  test_updated = test_text
+              else:
+                  matches = list(TEST_DIGEST_RE.finditer(test_text))
+                  if len(matches) != 1:
+                      fail(
+                          f"{IAC_TEST_FILE}: expected exactly one pinned "
+                          f"archview digest to repair, found {len(matches)}"
+                      )
+                  test_updated = TEST_DIGEST_RE.sub(
+                      lambda m: f"{m.group(1)}{m.group(2)}{new_hex}",
+                      test_text,
+                  )
+              if test_updated != test_text:
+                  changed[IAC_TEST_FILE] = test_updated
               if not changed:
                   print(
                       "infrastructure-as-code already pins archview to "
