@@ -768,8 +768,10 @@ instead of silently doing nothing. The runner has the deploy-only SSH key
 preinstalled.
 
 Vortex is not in the Ansible fleet inventory, so it deploys separately on a
-vortex self-hosted runner via `sudo /usr/local/bin/vortex-deploy` for the
-`vortex-archview` stack.
+self-hosted runner labelled `vortexservers` through the collection's built-in
+`fleet-deploy` wrapper for the `vortex-archview` stack. The wrapper's contract
+is `fleet-deploy <host> <stack> [deploy|restart]`, and the workflow runs
+`sudo -n /usr/local/bin/fleet-deploy vortex vortex-archview deploy`.
 
 The jobs are self-contained rather than calling reusable deploy workflows in
 private infrastructure repositories, because a public repository cannot call a

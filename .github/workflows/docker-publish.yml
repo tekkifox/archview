@@ -264,8 +264,10 @@ jobs:
   # declare, so a wrong mapping fails loudly instead of silently doing
   # nothing.
   #
-  # Vortex is not in the Ansible fleet inventory, so it deploys separately via
-  # the vortex-deploy wrapper on a vortex self-hosted runner.
+  # Vortex is not in the Ansible fleet inventory, so it deploys separately on a
+  # vortexservers self-hosted runner through the collection's built-in
+  # fleet-deploy wrapper, whose contract is
+  # `fleet-deploy <host> <stack> [deploy|restart]`.
   #
   # These jobs are self-contained instead of calling reusable deploy workflows
   # in private infrastructure repositories, because a public repository cannot
@@ -339,14 +341,10 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on:
       - self-hosted
-      - linux
-      - X64
       - vortexservers
     environment: production
     steps:
-      - name: Deploy via vortex-deploy
-        env:
-          STACKS: vortex-archview
+      - name: Deploy via fleet-deploy
         run: |
           set -euo pipefail
-          sudo /usr/local/bin/vortex-deploy "$STACKS" deploy
+          sudo -n /usr/local/bin/fleet-deploy vortex vortex-archview deploy
